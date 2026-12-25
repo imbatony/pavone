@@ -29,8 +29,11 @@ class StringUtils:
         if not folder:
             raise ValueError("文件夹路径不能为空")
         # 确保路径格式正确
-        folder = folder.replace("\\", "/").strip("/")
-        return folder
+        # 保留 POSIX 绝对路径和 Windows 共享目录的前导分隔符。
+        folder = folder.replace("\\", "/")
+        if len(folder) >= 3 and folder[1:3] == ":/" and not folder[3:].strip("/"):
+            return folder[:3]
+        return folder.rstrip("/") or "/"
 
     @staticmethod
     def sha_256_hash(s: str) -> str:

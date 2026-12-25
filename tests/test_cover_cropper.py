@@ -9,6 +9,12 @@ from pavone.core.cover_cropper import crop_right_cover
 from pavone.manager.execution import ExecutionManager
 from pavone.models import OperationItem
 from pavone.utils.operation_item_builder import OperationItemBuilder
+from pavone.utils.stringutils import StringUtils
+
+
+@pytest.mark.parametrize("folder", ["/", "/tmp/downloads", "//server/share", "D:/", "D:/downloads"])
+def test_download_folder_preserves_absolute_root(folder: str) -> None:
+    assert StringUtils.normalize_folder_path(folder + "/") == folder
 
 
 def test_download_landscape_then_crop_cover(tmp_path: Path) -> None:
