@@ -12,8 +12,11 @@ from typing import Any, Dict, List, Optional, Tuple
 import click
 import requests
 
+from ...config.settings import Config
+from ...core.cover_cropper import CoverCropper
 from ...jellyfin.client import JellyfinClientWrapper
-from ...models import BaseMetadata, ItemMetadata
+from ...jellyfin.exceptions import JellyfinAPIError
+from ...models import BaseMetadata, ItemMetadata, create_crop_cover_item
 from .utils import echo_error, echo_info, echo_success, echo_warning
 
 
@@ -468,6 +471,42 @@ class ImageManager:
         "thumb": "Thumb",
         "backdrop": "Backdrop",
     }
+
+    @classmethod
+    def upload_jacket(
+        cls, client: JellyfinClientWrapper, config: Config, item_id: str, url: str, *, primary: bool, thumb: bool
+    ) -> bool:
+        """共用一次封套下载，正封裁剪后上传，缩略图保留原图。"""
+        source = cls.download_image(url, "landscape")
+        if not source:
+            return False
+
+        images: dict[str, Path] = {}
+        success = True
+        if primary:
+            target = source.with_name(f"{source.stem}_cover.jpg")
+            crop = create_crop_cover_item(item_id)
+            crop.set_source_path(str(source))
+            crop.set_target_path(str(target))
+            if CoverCropper(config).execute(crop):
+                images[IMAGE_KIND_PRIMARY] = target
+            else:
+                echo_warning("  ✗ 裁剪封面失败，未替换原封面")
+                success = False
+        if thumb:
+            images[IMAGE_KIND_THUMB] = source
+
+        for kind, path in images.items():
+            try:
+                if client.upload_image(item_id, str(path), kind):
+                    echo_success(f"  ✓ {kind} 已更新")
+                else:
+                    echo_warning(f"  ✗ {kind} 上传失败")
+                    success = False
+            except (JellyfinAPIError, OSError) as exc:
+                echo_warning(f"  ✗ {kind} 上传失败: {exc}")
+                success = False
+        return success
 
     @classmethod
     def ensure_temp_dir(cls) -> Path:

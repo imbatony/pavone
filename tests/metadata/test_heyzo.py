@@ -6,9 +6,13 @@ HEYZO 元数据提取器测试
 测试 ID: 3456
 """
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
+
+import pytest
+import requests
 
 from pavone.plugins.metadata.heyzo_metadata import HeyzoMetadata
+from pavone.utils.http_utils import skip_retry_on_4xx
 
 
 class TestHeyzoMetadata:
@@ -73,11 +77,110 @@ class TestHeyzoMetadata:
         assert metadata is not None
         assert metadata.serial == "テストシリーズ"
 
-    def test_extract_metadata_from_bare_id(self):
+    @pytest.mark.parametrize(
+        "identifier",
+        [
+            "2419",
+            "HEYZO-2419",
+            "heyzo_2419",
+            "https://www.heyzo.com/moviepages/2419/index.html",
+            "https://heyzo.com/moviepages/2419/index.html?lang=ja",
+        ],
+    )
+    def test_extract_metadata_uses_current_url(self, identifier: str) -> None:
         resp = self._mock_html_response()
-        with patch.object(self.extractor, "fetch", return_value=resp):
-            metadata = self.extractor.extract_metadata("3456")
+        with patch.object(self.extractor, "fetch", return_value=resp) as fetch:
+            metadata = self.extractor.extract_metadata(identifier)
+
+        fetch.assert_called_once_with(
+            "https://www.heyzo.com/movie/2419", timeout=30, headers=ANY, should_retry=skip_retry_on_4xx
+        )
         assert metadata is not None
+        assert metadata.code == "HEYZO-2419"
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://www.heyzo.com/movie/2419",
+            "https://www.heyzo.com/movie/2419/",
+            "https://heyzo.com/movie/2419?lang=ja#details",
+        ],
+    )
+    def test_extract_metadata_from_movie_url(self, url: str) -> None:
+        resp = self._mock_html_response()
+        assert self.extractor.can_extract(url)
+        assert self.extractor._resolve(url) == ("2419", url)
+        with patch.object(self.extractor, "fetch", return_value=resp) as fetch:
+            metadata = self.extractor.extract_metadata(url)
+
+        fetch.assert_called_once_with(url, timeout=30, headers=ANY, should_retry=skip_retry_on_4xx)
+        assert metadata is not None
+        assert metadata.code == "HEYZO-2419"
+        assert "テスト動画" in metadata.title
+        assert metadata.premiered == "2023-06-20"
+
+    @pytest.mark.parametrize("path", ["/movie/241", "/movie/24190", "/movie/2419extra"])
+    def test_resolve_invalid_movie_url(self, path: str) -> None:
+        assert self.extractor._resolve(f"https://www.heyzo.com{path}") == (None, None)
+
+    @pytest.mark.parametrize("with_heading", [True, False])
+    def test_extract_current_page_with_html_accept_header(self, with_heading: bool) -> None:
+        heading = "<h1>新版测试影片</h1>" if with_heading else ""
+        html = f"""
+        <html><head>
+        <meta property="og:title" content="新版测试影片 | HEYZO">
+        <meta property="og:description" content="新版测试简介">
+        <meta property="og:image" content="/contents/3000/2419/images/player_thumbnail.jpg">
+        </head><body><main>{heading}
+        <div class="Movie_item__example"><span>出演</span><span>
+        <a href="/listpages/actor_1080_1">测试演员</a></span></div>
+        <div class="Movie_item__example"><span>配信日</span>2020年12月19日</div>
+        <div class="Movie_item__example"><span>シリーズ</span><a href="/listpages/series_188_1">测试系列</a></div>
+        <div class="Movie_item__example"><span>タグ</span><div><a href="/listpages/category_1_1">测试标签</a></div></div>
+        <div class="Movie_item__example"><span>評価</span>
+        <span class="Movie_ratingMeta__example">2.9<a href="#reviews">（コメント 10件）</a></span></div>
+        </main></body></html>
+        """
+        response = requests.Response()
+        response.url = "https://www.heyzo.com/movie/2419"
+        response.encoding = "utf-8"
+
+        def respond(url: str, **kwargs: object) -> requests.Response:
+            headers = kwargs.get("headers")
+            accepts_html = isinstance(headers, dict) and headers.get("Accept") == "text/html"
+            response.status_code = 200 if accepts_html else 404
+            response._content = html.encode("utf-8") if accepts_html else b"<h1>404 Not Found</h1>"
+            return response
+
+        with patch("pavone.utils.http_utils.requests.get", side_effect=respond) as get:
+            metadata = self.extractor.extract_metadata(response.url)
+
+        assert get.call_count == 1
+        assert metadata is not None
+        assert metadata.title == "HEYZO-2419 新版测试影片"
+        assert metadata.code == "HEYZO-2419"
+        assert metadata.plot == "新版测试简介"
+        assert metadata.actors == ["测试演员"]
+        assert metadata.premiered == "2020-12-19"
+        assert metadata.serial == "测试系列"
+        assert metadata.tags == ["测试标签"]
+        assert metadata.rating == 2.9
+        assert metadata.cover == "https://www.heyzo.com/contents/3000/2419/images/player_thumbnail.jpg"
+
+    def test_http_404_is_not_retried(self) -> None:
+        response = requests.Response()
+        response.status_code = 404
+        response.url = "https://www.heyzo.com/movie/9999"
+        with patch("pavone.utils.http_utils.requests.get", return_value=response) as get:
+            assert self.extractor.extract_metadata(response.url) is None
+        assert get.call_count == 1
+        assert self.extractor.get_last_diagnostic()["http_status"] == 404
+
+    def test_current_page_without_movie_title_is_rejected(self) -> None:
+        response = self._mock_html_response()
+        response.text = '<html><meta property="og:title" content="HEYZO"><main></main></html>'
+        with patch.object(self.extractor, "fetch", return_value=response):
+            assert self.extractor.extract_metadata("https://www.heyzo.com/movie/2419") is None
 
     def test_extract_metadata_invalid_url(self):
         assert self.extractor.extract_metadata("https://example.com/") is None

@@ -29,6 +29,7 @@ class OperationType:
     """
 
     DOWNLOAD = "download"  # 下载资源
+    CROP_COVER = "crop_cover"  # 从横图生成封面
     MOVE = "move"  # 移动资源
     SAVE_METADATA = "save_metadata"  # 保存元数据
 

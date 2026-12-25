@@ -147,6 +147,24 @@ class TestSearchManager:
         assert len(results) == 1
         assert results[0].code == "ABC-001"
 
+    def test_iter_search_site_lookup_error_continues(self) -> None:
+        failing_plugin = Mock()
+        failing_plugin.name = "Failing"
+        failing_plugin.get_site_name.side_effect = RuntimeError("站点信息不可用")
+        working_plugin = Mock()
+        working_plugin.name = "Working"
+        working_plugin.get_site_name.return_value = "Site2"
+        expected = create_result("ABC-001", site="Site2")
+        working_plugin.search.return_value = [expected]
+        mock_pm = Mock()
+        mock_pm.get_all_search_plugins.return_value = [failing_plugin, working_plugin]
+
+        results = list(SearchManager(mock_pm).iter_search("ABC-001", enable_sites=["Site2"]))
+
+        assert results == [expected]
+        failing_plugin.search.assert_not_called()
+        working_plugin.search.assert_called_once_with("ABC-001", 20)
+
 
 class TestSearchManagerDedup:
     """SearchManager 去重功能测试"""

@@ -2,9 +2,13 @@
 Jellyfin 客户端单元测试
 """
 
+import base64
+import io
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pytest
+from PIL import Image
 
 from pavone.config.configs import JellyfinConfig
 from pavone.jellyfin import (
@@ -52,6 +56,48 @@ class TestJellyfinClientWrapperInit:
         config = JellyfinConfig(server_url="")
         with pytest.raises(ValueError):
             JellyfinClientWrapper(config)
+
+
+class TestJellyfinImageUpload:
+    @pytest.mark.parametrize(
+        ("image_format", "suffix", "image_type", "content_type"),
+        [
+            ("JPEG", ".jpg", "Primary", "image/jpeg"),
+            ("PNG", ".png", "Thumb", "image/png"),
+            ("WEBP", ".webp", "Backdrop", "image/jpeg"),
+        ],
+    )
+    def test_upload_base64_image(
+        self,
+        tmp_path: Path,
+        jellyfin_api_config: JellyfinConfig,
+        image_format: str,
+        suffix: str,
+        image_type: str,
+        content_type: str,
+    ) -> None:
+        image_path = tmp_path / f"cover{suffix}"
+        with Image.new("RGB", (4, 4), "white") as image:
+            image.save(image_path, image_format)
+        with patch("pavone.jellyfin.client.JellyfinClient"), patch("requests.post") as post:
+            post.return_value.status_code = 204
+            client = JellyfinClientWrapper(jellyfin_api_config)
+            assert client.upload_image("item1", str(image_path), image_type)
+
+        post.assert_called_once()
+        kwargs = post.call_args.kwargs
+        decoded = base64.b64decode(kwargs["data"], validate=True)
+        expected_path = image_path.with_suffix(".jpg") if image_format == "WEBP" else image_path
+        assert decoded == expected_path.read_bytes()
+        with Image.open(io.BytesIO(decoded)) as uploaded:
+            uploaded.verify()
+        assert kwargs["headers"]["Content-Type"] == content_type
+        assert kwargs["headers"]["X-Emby-Token"] == jellyfin_api_config.api_key
+        assert kwargs["verify"] == jellyfin_api_config.verify_ssl
+        endpoint = f"http://localhost:8096/Items/item1/Images/{image_type}"
+        if image_type == "Backdrop":
+            endpoint += "/0"
+        assert post.call_args.args == (endpoint,)
 
 
 class TestJellyfinClientAuthentication:

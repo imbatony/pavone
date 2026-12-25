@@ -186,6 +186,29 @@ class TestJavratePlugin(unittest.TestCase):
         self.assertEqual(result[0]._extra.get(VideoCoreExtraKeys.CODE), "SNOS-080")
         # desc 包含 code 和 quality
         self.assertIn("SNOS-080", result[0].desc)
+        self.assertEqual(result[0].get_url(), "https://cloud.avking.xyz/20260205/test-uuid/index.m3u8")
+
+    @patch.object(JavratePlugin, "fetch")
+    def test_extract_prefers_signed_player_url(self, mock_fetch):
+        """播放器签名地址优先于 JSON-LD 中未签名的 contentUrl。"""
+        signed_url = "https://cdn.example/playlist.m3u8?token=abc&amp;expires=1&amp;token_path=%2Fx%2F&amp;vid=v"
+        mock_response = MagicMock()
+        mock_response.text = self.sample_html
+        mock_response.related_html = f"initialSignedUrl: '{signed_url}'"
+        mock_fetch.return_value = mock_response
+
+        result = self.plugin.extract(self.test_url)
+
+        self.assertEqual(len(result), 1)
+        self.assertEqual(
+            result[0].get_url(),
+            "https://cdn.example/playlist.m3u8?token=abc&expires=1&token_path=%2Fx%2F&vid=v",
+        )
+        headers = result[0].get_effective_headers()
+        self.assertEqual(headers["Referer"], "https://www.javrate.com/")
+        self.assertEqual(headers["Origin"], "https://www.javrate.com")
+        mock_fetch.assert_called_once()
+        self.assertTrue(mock_fetch.call_args.kwargs["include_player"])
 
     @patch.object(JavratePlugin, "fetch")
     def test_extract_success_no_jsonld(self, mock_fetch):

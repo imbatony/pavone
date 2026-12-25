@@ -356,6 +356,7 @@ def enrich(  # noqa: C901
         extractors_to_try = candidates[:1] if is_url else candidates
 
         remote_metadata = None
+        crop_cover = False
         last_error: Optional[str] = None
         for ext in extractors_to_try:
             ext_name = getattr(ext, "name", ext.__class__.__name__)
@@ -367,6 +368,7 @@ def enrich(  # noqa: C901
                 echo_warning(f"提取失败 [{ext_name}]: {e}")
                 remote_metadata = None
             if remote_metadata is not None:
+                crop_cover = getattr(ext, "crop_cover", False) is True
                 break
             if len(extractors_to_try) > 1:
                 echo_info("尝试下一个候选...")
@@ -465,14 +467,21 @@ def enrich(  # noqa: C901
 
         # 总结变更
         total_changes = added_count + updated_count + merged_count
-        if total_changes == 0:
+        cover_url = getattr(remote_metadata, "cover", None)
+        poster_url = getattr(remote_metadata, "poster", None)
+        if crop_cover and not poster_url:
+            poster_url = cover_url
+        if total_changes == 0 and not (crop_cover and cover_url):
             echo_info("没有需要更新的内容")
             return 0
 
-        echo_success("\n发现以下变更:")
-        echo_info(f"  + {added_count} 个新字段会被添加")
-        echo_info(f"  ~ {updated_count} 个字段会被更新")
-        echo_info(f"  ≈ {merged_count} 个字段会被合并")
+        if total_changes:
+            echo_success("\n发现以下变更:")
+            echo_info(f"  + {added_count} 个新字段会被添加")
+            echo_info(f"  ~ {updated_count} 个字段会被更新")
+            echo_info(f"  ≈ {merged_count} 个字段会被合并")
+        else:
+            echo_info("文字元数据无变化，仅检查图片")
 
         # 用户确认
         echo_info("")
@@ -483,8 +492,6 @@ def enrich(  # noqa: C901
             return 1
 
         # 决定每种图片是否需要上传（按 image_policy 计算）
-        cover_url = getattr(remote_metadata, "cover", None)
-        poster_url = getattr(remote_metadata, "poster", None)
         backdrop_url = getattr(remote_metadata, "backdrop", None)
         backdrop_urls: list[str] = getattr(remote_metadata, "backdrops", None) or []
         if not backdrop_urls and backdrop_url:
@@ -547,18 +554,20 @@ def enrich(  # noqa: C901
 
         replace_images = do_cover or do_poster or do_backdrops
 
-        # 合并元数据
-        merged_updates = MetadataComparison.merge_metadata(local_metadata, remote_metadata, comparison, force)
+        images_ok = True
 
         # 下载图片和上传到Jellyfin
         if replace_images:
             echo_info("\n正在处理图片...")
 
-            # 使用 Jellyfin 远程图片下载功能（让 Jellyfin 自己下载）
-            # 这样可以避免直接上传的权限问题
+            shared_thumb = crop_cover and poster_url == cover_url
+            if crop_cover and cover_url and (do_cover or (shared_thumb and do_poster)):
+                images_ok = ImageManager.upload_jacket(
+                    jf_client, config, target_video_id, cover_url, primary=do_cover, thumb=shared_thumb and do_poster
+                )
 
             # 下载并上传封面图
-            if cover_url and do_cover:
+            if cover_url and do_cover and not crop_cover:
                 try:
                     echo_info(f"  设置封面图: {cover_url}")
                     jf_client.download_remote_image(target_video_id, cover_url, "Primary")
@@ -575,7 +584,7 @@ def enrich(  # noqa: C901
                         echo_warning(f"  ✗ 封面图处理失败: {e2}")
 
             # 下载并上传海报图（作为 Thumb）
-            if poster_url and do_poster:
+            if poster_url and do_poster and not shared_thumb:
                 try:
                     echo_info(f"  设置海报图: {poster_url}")
                     jf_client.download_remote_image(target_video_id, poster_url, "Thumb")
@@ -610,7 +619,13 @@ def enrich(  # noqa: C901
         else:
             echo_info("\n跳过图片下载")
 
+        if not total_changes:
+            if replace_images:
+                ImageManager.cleanup_temp_dir()
+            return 0 if images_ok else 1
+
         # 调用Jellyfin API更新元数据
+        merged_updates = MetadataComparison.merge_metadata(local_metadata, remote_metadata, comparison, force)
         echo_info("正在应用元数据到Jellyfin...")
         success = JellyfinMetadataUpdater.update_jellyfin_metadata(jf_client, target_video_id, merged_updates)
 
@@ -625,7 +640,7 @@ def enrich(  # noqa: C901
         # 清理临时文件
         ImageManager.cleanup_temp_dir()
 
-        return 0 if success else 1
+        return 0 if success and images_ok else 1
 
     except Exception as e:
         echo_error(f"出错: {e}")

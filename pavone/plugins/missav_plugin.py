@@ -19,6 +19,7 @@ from .search.base import SearchPlugin
 
 # 定义插件名称和版本
 PLUGIN_NAME = "MissAV"
+FC2_SEARCH_PATTERN = re.compile(r"(?<![a-z0-9])fc2(?=ppv|\d|[^a-z0-9]|$)", re.IGNORECASE)
 PLUGIN_VERSION = "2.0.0"
 PLUGIN_DESCRIPTION = "MissAV统一插件：支持搜索、元数据提取和视频下载"
 PLUGIN_AUTHOR = "PAVOne"
@@ -50,6 +51,8 @@ class MissAVPlugin(ExtractorPlugin, MetadataPlugin, SearchPlugin):
     同时实现搜索、元数据提取和视频下载三种功能（通过多继承）
     """
 
+    crop_cover = True
+
     def __init__(self):
         """初始化MissAV插件"""
         # 多继承时，由于 SearchPlugin 有不同的 __init__ 签名，
@@ -78,10 +81,9 @@ class MissAVPlugin(ExtractorPlugin, MetadataPlugin, SearchPlugin):
     def search(self, keyword: str, limit: int = 20) -> List[SearchResult]:
         """执行搜索操作"""
         code = CodeExtractUtils.extract_code_from_text(keyword)
+        if FC2_SEARCH_PATTERN.search(keyword) or (code and code.upper().startswith("FC2-")):
+            return []
         if code:
-            # 如果是FC2编号，转换格式
-            if code.startswith("FC2") or code.startswith("fc2"):
-                code = code[:3] + "-PPV" + code[3:]
             code = code.lower()
             url = f"{self.base_url}/ja/{code}"
             # 搜索时减少重试次数，快速失败
@@ -105,10 +107,7 @@ class MissAVPlugin(ExtractorPlugin, MetadataPlugin, SearchPlugin):
 
     def _parse_video_page(self, html: str, code: str) -> SearchResult:
         """解析视频页面，提取视频信息"""
-        # 标准化 code：转换为大写并移除 -PPV
         normalized_code = code.upper()
-        if normalized_code.startswith("FC2-PPV-"):
-            normalized_code = normalized_code.replace("FC2-PPV-", "FC2-")
 
         return SearchResult(
             site=self.site_name,
@@ -128,13 +127,13 @@ class MissAVPlugin(ExtractorPlugin, MetadataPlugin, SearchPlugin):
             self.logger.warning(f"No search results found for keyword: {keyword}")
             return results
 
-        matches = matches[:limit]
         for match in matches:
+            if len(results) >= limit:
+                break
             url, alt, title = match
-            # 标准化 code：移除 FC2-PPV 中的 -PPV 部分
+            if FC2_SEARCH_PATTERN.search(alt) or FC2_SEARCH_PATTERN.search(url):
+                continue
             code = alt.upper()
-            if code.startswith("FC2-PPV-"):
-                code = code.replace("FC2-PPV-", "FC2-")
 
             result = SearchResult(
                 site=self.site_name,
@@ -268,7 +267,7 @@ class MissAVPlugin(ExtractorPlugin, MetadataPlugin, SearchPlugin):
 
             # 使用 OperationItemBuilder 构建下载项
             op_builder = OperationItemBuilder(self.site_name, metadata_dict["original_title"], metadata_dict["video_code"])
-            op_builder.set_cover(metadata_dict["cover_image"]).set_landscape(metadata_dict["cover_image"]).set_metadata(
+            op_builder.set_landscape(metadata_dict["cover_image"], crop_cover=self.crop_cover).set_metadata(
                 metadata
             ).set_actors(metadata_dict["actors"]).set_studio(metadata_dict["studio"]).set_year(metadata.year)
 

@@ -6,7 +6,7 @@ AV01统一插件
 该插件完全基于API，不需要解析HTML：
 1. 从 geo API 获取 token
 2. 从 /api/v1/videos/{id} 获取视频元数据
-3. 从 /cdn-access 获取 CDN access token
+3. 从 /cdn-access 获取视频播放授权
 4. 从 /manifest/master.m3u8 获取播放列表
 """
 
@@ -18,7 +18,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Dict, List, Optional, cast
-from urllib.parse import quote, urljoin, urlparse
+from urllib.parse import quote, urlencode, urljoin, urlparse
 
 from ..models import MovieMetadata, OperationItem, Quality
 from ..utils import CodeExtractUtils
@@ -60,6 +60,8 @@ class GeoData:
     comp: bool = False
     token_v2: str = ""
     dynamic_playlist: bool = False
+    r2_cover: bool = False
+    access_token: str = ""
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "GeoData":
@@ -93,6 +95,8 @@ class GeoData:
             comp=bool(data.get("comp", False)),
             token_v2=str(data.get("token_v2", data["token"])),
             dynamic_playlist=bool(data.get("dynamic_playlist", False)),
+            r2_cover=bool(data.get("r2_cover", False)),
+            access_token=data.get("access_token") or "",
         )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -110,6 +114,8 @@ class GeoData:
             "comp": self.comp,
             "token_v2": self.token_v2,
             "dynamic_playlist": self.dynamic_playlist,
+            "r2_cover": self.r2_cover,
+            "access_token": self.access_token,
         }
 
     def is_expired(self, current_time: Optional[float] = None) -> bool:
@@ -172,6 +178,7 @@ class AV01VideoMetadata:
     tags: Optional[List[Dict[str, str]]] = None
     poster: Optional[str] = None
     storage_base: Optional[str] = None
+    r2_status: Optional[str] = None
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "AV01VideoMetadata":
@@ -232,6 +239,7 @@ class AV01VideoMetadata:
             tags=data.get("tags"),
             poster=data.get("poster"),
             storage_base=data.get("storage_base"),
+            r2_status=data.get("r2_status"),
         )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -254,6 +262,7 @@ class AV01VideoMetadata:
             "tags": self.tags,
             "poster": self.poster,
             "storage_base": self.storage_base,
+            "r2_status": self.r2_status,
         }
 
     def get_actor_names(self) -> List[str]:
@@ -333,6 +342,8 @@ class AV01Plugin(ExtractorPlugin, MetadataPlugin):
     AV01统一插件
     同时实现元数据提取和视频下载两种功能（通过多继承）
     """
+
+    crop_cover = True
 
     def __init__(self):
         """初始化AV01插件"""
@@ -472,13 +483,13 @@ class AV01Plugin(ExtractorPlugin, MetadataPlugin):
 
             self.logger.info(f"获取到视频元数据: {video_metadata.title}")
 
-            # 4. 获取 CDN access token 和新版 master manifest
+            # 静态清单缺少授权时也可能返回 200，但不同分片会指向同一段内容。
             access_token = self._get_cdn_access_token(video_id, geo_data)
             if not access_token:
                 self.logger.error(f"无法获取CDN access token: {video_id}")
                 return []
 
-            video_urls = self._get_video_manifest(video_id, video_metadata, access_token)
+            video_urls = self._get_video_manifest(video_id, video_metadata, access_token, geo_data.dynamic_playlist)
 
             if not video_urls:
                 self.logger.error(f"无法获取视频播放列表: {video_id}")
@@ -537,7 +548,7 @@ class AV01Plugin(ExtractorPlugin, MetadataPlugin):
                 cover_image = video_metadata.poster
             elif video_metadata.cover:
                 # 使用geo认证构建封面URL
-                cover_image = self._build_cover_url(video_id, geo_data)
+                cover_image = self._build_cover_url(video_id, geo_data, video_metadata.r2_status)
 
             # 描述
             description = video_metadata.description
@@ -617,7 +628,7 @@ class AV01Plugin(ExtractorPlugin, MetadataPlugin):
                 cover_image = video_metadata.poster
             elif video_metadata.cover:
                 # 使用geo认证构建封面URL
-                cover_image = self._build_cover_url(video_id, geo_data)
+                cover_image = self._build_cover_url(video_id, geo_data, video_metadata.r2_status)
 
             # 描述
             description = video_metadata.description
@@ -650,9 +661,9 @@ class AV01Plugin(ExtractorPlugin, MetadataPlugin):
 
             # 使用 OperationItemBuilder 构建下载项
             op_builder = OperationItemBuilder(SITE_NAME, title, video_code)
-            op_builder.set_cover(cover_image).set_landscape(cover_image).set_metadata(metadata).set_actors(actors).set_studio(
-                studio
-            ).set_year(release_year)
+            op_builder.set_landscape(cover_image, crop_cover=self.crop_cover).set_metadata(metadata).set_actors(
+                actors
+            ).set_studio(studio).set_year(release_year)
 
             # 构建下载选项
             for quality_key, video_url in video_urls.items():
@@ -682,27 +693,22 @@ class AV01Plugin(ExtractorPlugin, MetadataPlugin):
             self.logger.error(f"构建下载选项失败: {e}")
             return []
 
-    def _build_cover_url(self, video_id: str, geo_data: GeoData) -> Optional[str]:
+    def _build_cover_url(self, video_id: str, geo_data: GeoData, r2_status: Optional[str] = None) -> Optional[str]:
         """构建封面图片URL"""
-        try:
-            token = geo_data.token
-            expires = geo_data.expires
-            ip = geo_data.ip
-
-            if not all([token, expires, ip]):
+        if geo_data.r2_cover and r2_status in ("COVER_ONLY", "COMPLETE") and geo_data.token_v2:
+            params = {"token_v2": geo_data.token_v2, "expires": geo_data.expires, "ip": geo_data.ip}
+            if not all(params.values()):
                 return None
+            return f"https://files.iw01.xyz/covers/{video_id}/640.jpg?{urlencode(params)}"
 
-            # AV01封面格式
-            cover_url = (
-                f"https://static.av01.tv/media/videos/tmb/{video_id}/1.jpg/format=webp/wlv=800"
-                f"?t={token}&e={expires}&ip={ip}"
-            )
-
-            self.logger.debug(f"构建封面URL: {cover_url[:100]}...")
-            return cover_url
-        except Exception as e:
-            self.logger.error(f"构建封面URL失败: {e}")
+        host = "static2.av01.tv" if geo_data.continent == "EU" else "static.av01.tv"
+        if geo_data.access_token:
+            params = {"access_token": geo_data.access_token}
+        else:
+            params = {"t": geo_data.token, "e": geo_data.expires, "ip": geo_data.ip}
+        if not all(params.values()):
             return None
+        return f"https://{host}/media/videos/tmb/{video_id}/1.jpg/format=webp/wlv=800?{urlencode(params)}"
 
     def _get_geo_data(self, force_refresh: bool = False) -> Optional[GeoData]:
         """获取geo数据（包含token）"""
@@ -789,7 +795,8 @@ class AV01Plugin(ExtractorPlugin, MetadataPlugin):
             token_v2 = quote(geo_data.token_v2, safe="")
             expires = quote(geo_data.expires, safe="")
             ip = quote(geo_data.ip, safe="")
-            access_url = f"{CDN_API_BASE}/{video_id}/cdn-access?token_v2={token_v2}&expires={expires}&ip={ip}"
+            api_base = CDN_API_BASE if geo_data.dynamic_playlist else VIDEO_API_BASE
+            access_url = f"{api_base}/{video_id}/cdn-access?token_v2={token_v2}&expires={expires}&ip={ip}"
             response = self.fetch(access_url, timeout=30, verify_ssl=True)
             if response.status_code != 200:
                 self.logger.error(f"获取CDN access token失败，状态码: {response.status_code}")
@@ -811,8 +818,9 @@ class AV01Plugin(ExtractorPlugin, MetadataPlugin):
         video_id: str,
         video_metadata: AV01VideoMetadata,
         access_token: str,
+        dynamic_playlist: bool,
     ) -> Dict[str, str]:
-        """获取新版 master manifest，并为各清晰度播放列表附加认证信息。"""
+        """使用对应授权服务的地址解析子清单，静态清单要求 HLS 分片路径。"""
         try:
             manifest_url = f"{VIDEO_API_BASE}/{video_id}/manifest/master.m3u8"
             if video_metadata.storage_base:
@@ -824,12 +832,16 @@ class AV01Plugin(ExtractorPlugin, MetadataPlugin):
                 self.logger.error(f"获取master manifest失败，状态码: {response.status_code}")
                 return {}
 
-            cdn_manifest_url = f"{CDN_API_BASE}/{video_id}/manifest/master.m3u8"
-            video_urls = self._parse_m3u8_playlist(response.text, cdn_manifest_url)
-            encoded_token = quote(access_token, safe="")
+            base_url = f"{CDN_API_BASE}/{video_id}/manifest/master.m3u8" if dynamic_playlist else manifest_url
+            video_urls = self._parse_m3u8_playlist(response.text, base_url)
+            params = {"access_token": access_token}
+            if not dynamic_playlist:
+                params["segment_path"] = "hls"
+            query = urlencode(params)
             return {
-                quality: f"{url}{'&' if '?' in url else '?'}access_token={encoded_token}"
+                quality: f"{url}{'&' if '?' in url else '?'}{query}"
                 for quality, url in video_urls.items()
+                if urlparse(url).netloc == urlparse(base_url).netloc and urlparse(url).scheme == "https"
             }
         except Exception as e:
             self.logger.error(f"获取master manifest异常: {e}")

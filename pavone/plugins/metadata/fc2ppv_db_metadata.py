@@ -14,6 +14,7 @@ ID 格式: 纯数字 FC2 PPV 编号
 直接解析该对象，而非拼凑 og meta / DOM，字段更全也更准确。
 """
 
+import io
 import json
 import re
 from pathlib import Path
@@ -22,6 +23,7 @@ from urllib.parse import urlparse
 
 import requests
 from bs4 import BeautifulSoup
+from PIL import Image
 
 from ...models import BaseMetadata
 from ...utils.http_utils import HttpUtils
@@ -44,6 +46,7 @@ AGE_COOKIE = {"name": "age-verified", "value": "true", "domain": "fc2ppv-db.com"
 
 # 图片托管 CDN（thumbnailLocal / imageLocal 均为相对此根的路径）
 CDN_BASE = "https://d39jz7pbpqkw9s.cloudfront.net"
+PPVDATABANK_COVER_URL_TEMPLATE = "https://ppvdatabank.com/article/{movie_id}/img/thumb.webp"
 
 # 匹配 RSC flight chunk: self.__next_f.push([1,"<js-string>"])
 _FLIGHT_CHUNK = re.compile(r'self\.__next_f\.push\(\[1,"((?:[^"\\]|\\.)*)"\]\)')
@@ -78,7 +81,7 @@ class Fc2ppvDbMetadata(FC2BaseMetadata):
         尽早返回，避免等待图片等资源完全加载。
         """
         movie_id = url.rstrip("/").split("/")[-1]
-        return HttpUtils.fetch_with_browser(
+        response = HttpUtils.fetch_with_browser(
             url=url,
             proxy_config=self.config.proxy,
             logger=self.logger,
@@ -88,7 +91,15 @@ class Fc2ppvDbMetadata(FC2BaseMetadata):
             cookies=[AGE_COOKIE],
             browser_user_data_path=str(self._browser_user_data_path()),
             browser_load_mode="normal",
+            not_found_check=self._is_not_found_page,
         )
+        response.raise_for_status()
+        return response
+
+    @staticmethod
+    def _is_not_found_page(html: str) -> bool:
+        heading = BeautifulSoup(html, "lxml").find("h1")
+        return heading is not None and heading.get_text(strip=True) == "404"
 
     def _cache_base_dir(self) -> Path:
         configured = self.config.download.cache_dir
@@ -121,7 +132,7 @@ class Fc2ppvDbMetadata(FC2BaseMetadata):
             return None
 
         code = self._build_fc2_code(movie_id)
-        cover = self._cdn(video.get("thumbnailLocal"))
+        cover = self._fetch_preferred_cover(movie_id) or self._cdn(video.get("thumbnailLocal"))
         images = [self._as_dict(img) for img in self._as_list(video.get("images"))]
         backdrops = [
             url for img in sorted(images, key=lambda i: i.get("sortOrder", 0)) if (url := self._cdn(img.get("imageLocal")))
@@ -149,6 +160,19 @@ class Fc2ppvDbMetadata(FC2BaseMetadata):
         metadata.official_rating = "JP-18+"
         self.logger.info(f"成功提取元数据: {code}")
         return metadata
+
+    def _fetch_preferred_cover(self, movie_id: str) -> Optional[str]:
+        """优先使用可正常解码的 PPVDataBank 封面，不存在或下载失败时保留本站图片。"""
+        url = PPVDATABANK_COVER_URL_TEMPLATE.format(movie_id=movie_id)
+        try:
+            response = self.fetch(url, timeout=10, max_retry=1)
+            with Image.open(io.BytesIO(response.content)) as image:
+                image.verify()
+        except (requests.RequestException, OSError, ValueError) as exc:
+            self.logger.warning(f"PPVDataBank 封面不可用，保留 FC2PPV-DB 封面 ({movie_id}): {exc}")
+            return None
+        self.logger.info(f"优先使用 PPVDataBank 封面: {url}")
+        return url
 
     # ── RSC payload 解析 ──
 

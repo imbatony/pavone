@@ -64,7 +64,9 @@ class OperationItem:
 
     def support_children(self) -> bool:
         """判断是否支持子项"""
-        return self.item_type in (ItemType.VIDEO, ItemType.STREAM)
+        return self.item_type in (ItemType.VIDEO, ItemType.STREAM) or (
+            self.opt_type == OperationType.DOWNLOAD and self.get_subtype() == ItemSubType.LANDSCAPE
+        )
 
     def get_quality_info(self) -> str:
         """获取质量信息"""
@@ -595,6 +597,13 @@ def create_thumbnail_item(
         OpertionItem: 创建的下载操作项
     """
     return create_image_item(url, title, ItemSubType.THUMBNAIL, custom_headers)
+
+
+def create_crop_cover_item(title: str) -> OperationItem:
+    """从父项下载的横图生成封面。"""
+    item = OperationItem(OperationType.CROP_COVER, ItemType.IMAGE, f"{title} (裁剪封面)")
+    item.set_subtype(ItemSubType.COVER)
+    return item
 
 
 def create_landscape_item(
