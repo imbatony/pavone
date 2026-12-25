@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from pavone.models.constants import Quality
+from pavone.models.constants import ItemSubType, ItemType, OperationType, Quality
 from pavone.models.metadata import MovieMetadata
 from pavone.models.operation import OperationItem
 from pavone.models.search_result import SearchResult
@@ -428,7 +428,10 @@ class TestMissAVPlugin(unittest.TestCase):
 
             # 验证子项中包含元数据项
             children = first_item.get_children()
-            self.assertGreater(len(children), 0)
+            images = [child for child in children if child.item_type == ItemType.IMAGE]
+            self.assertEqual(len(images), 1)
+            self.assertEqual(images[0].get_subtype(), ItemSubType.LANDSCAPE)
+            self.assertEqual([child.opt_type for child in images[0].get_children()], [OperationType.CROP_COVER])
 
             # 查找元数据项并验证code字段
             metadata_item = None

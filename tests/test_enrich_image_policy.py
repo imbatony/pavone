@@ -21,8 +21,13 @@ from pavone.config.configs import Config
 from pavone.models import MovieMetadata
 from pavone.models.jellyfin_item import ItemMetadata
 from pavone.plugins.av01_plugin import AV01Plugin
+from pavone.plugins.missav_plugin import MissAVPlugin
 
 
+@pytest.mark.parametrize(
+    "plugin_type, url",
+    [(AV01Plugin, "https://www.av01.media/jp/video/217688/mida-798-lada"), (MissAVPlugin, "https://missav.ai/ja/test-123")],
+)
 @pytest.mark.parametrize(
     "options, expected",
     [
@@ -32,13 +37,19 @@ from pavone.plugins.av01_plugin import AV01Plugin
         (["--images", "none"], {}),
     ],
 )
-def test_enrich_jacket_without_text_changes(tmp_path: Path, options: list[str], expected: dict[str, tuple[int, int]]) -> None:
+def test_enrich_jacket_without_text_changes(
+    tmp_path: Path,
+    options: list[str],
+    expected: dict[str, tuple[int, int]],
+    plugin_type: type[AV01Plugin] | type[MissAVPlugin],
+    url: str,
+) -> None:
     config = Config()
     config.jellyfin.enabled = True
     config.jellyfin.server_url = "https://jellyfin.example"
-    url = "https://www.av01.media/jp/video/217688/mida-798-lada"
+    plugin = plugin_type()
     movie = MovieMetadata(
-        identifier="test", site="AV01", code="TEST", title="Test", url=url, cover="https://example.org/a.jpg"
+        identifier="test", site=plugin.site_name, code="TEST", title="Test", url=url, cover="https://example.org/a.jpg"
     )
     source = tmp_path / "landscape.jpg"
     Image.new("RGB", (952, 640)).save(source)
@@ -54,14 +65,14 @@ def test_enrich_jacket_without_text_changes(tmp_path: Path, options: list[str], 
     with (
         patch(f"{module}.get_config", return_value=config),
         patch(f"{module}.get_plugin_manager") as plugins,
-        patch.object(AV01Plugin, "extract_metadata", return_value=movie),
+        patch.object(plugin, "extract_metadata", return_value=movie),
         patch(f"{module}.JellyfinClientWrapper") as client,
         patch(f"{module}.MetadataComparison.display_comparison", return_value=(0, 0, 0)),
         patch(f"{module}.JellyfinMetadataUpdater.update_jellyfin_metadata") as update,
         patch.object(ImageManager, "download_image", return_value=source) as download,
         patch.object(ImageManager, "cleanup_temp_dir"),
     ):
-        plugins.return_value.get_metadata_extractors.return_value = [AV01Plugin()]
+        plugins.return_value.get_metadata_extractors.return_value = [plugin]
         client.return_value.get_item.return_value.metadata = {"ImageTags": {"Primary": "existing"}}
         client.return_value.upload_image.side_effect = upload
         result = CliRunner().invoke(enrich, [url, "video-id", "--yes", *options], standalone_mode=False)

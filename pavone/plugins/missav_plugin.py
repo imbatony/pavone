@@ -51,6 +51,8 @@ class MissAVPlugin(ExtractorPlugin, MetadataPlugin, SearchPlugin):
     同时实现搜索、元数据提取和视频下载三种功能（通过多继承）
     """
 
+    crop_cover = True
+
     def __init__(self):
         """初始化MissAV插件"""
         # 多继承时，由于 SearchPlugin 有不同的 __init__ 签名，
@@ -265,7 +267,7 @@ class MissAVPlugin(ExtractorPlugin, MetadataPlugin, SearchPlugin):
 
             # 使用 OperationItemBuilder 构建下载项
             op_builder = OperationItemBuilder(self.site_name, metadata_dict["original_title"], metadata_dict["video_code"])
-            op_builder.set_cover(metadata_dict["cover_image"]).set_landscape(metadata_dict["cover_image"]).set_metadata(
+            op_builder.set_landscape(metadata_dict["cover_image"], crop_cover=self.crop_cover).set_metadata(
                 metadata
             ).set_actors(metadata_dict["actors"]).set_studio(metadata_dict["studio"]).set_year(metadata.year)
 
