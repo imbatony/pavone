@@ -11,6 +11,7 @@ from pavone.models.operation import (
     OperationItem,
     create_backdrop_item,
     create_cover_item,
+    create_crop_cover_item,
     create_landscape_item,
     create_metadata_item,
     create_poster_item,
@@ -48,6 +49,7 @@ class OperationItemBuilder:
         self._cover_url: Optional[str] = None
         self._poster_url: Optional[str] = None
         self._landscape_url: Optional[str] = None
+        self._crop_cover = False
         self._backdrop_url: Optional[str] = None
         self._thumbnail_url: Optional[str] = None
         self._metadata: Optional[MovieMetadata] = None
@@ -119,18 +121,20 @@ class OperationItemBuilder:
             self._poster_url = url
         return self
 
-    def set_landscape(self, url: Optional[str]) -> "OperationItemBuilder":
+    def set_landscape(self, url: Optional[str], *, crop_cover: bool = False) -> "OperationItemBuilder":
         """
         设置横版封面图片URL
 
         Args:
             url: 横版封面图片URL
+            crop_cover: 没有独立封面时，从下载后的横图右侧生成封面
 
         Returns:
             self，支持链式调用
         """
         if url:
             self._landscape_url = url
+            self._crop_cover = crop_cover
         return self
 
     def set_backdrop(self, url: Optional[str]) -> "OperationItemBuilder":
@@ -263,6 +267,8 @@ class OperationItemBuilder:
                 landscape_item = create_landscape_item(
                     url=self._landscape_url, title=self.title, custom_headers=self._custom_headers
                 )
+                if self._crop_cover and not self._cover_url:
+                    landscape_item.append_child(create_crop_cover_item(self.title))
                 stream_item.append_child(landscape_item)
 
             # 添加背景图
@@ -299,6 +305,7 @@ class OperationItemBuilder:
         self._cover_url = None
         self._poster_url = None
         self._landscape_url = None
+        self._crop_cover = False
         self._backdrop_url = None
         self._thumbnail_url = None
         self._metadata = None

@@ -13,6 +13,7 @@ from ..core import (
     MetadataSaver,
     Operator,
 )
+from ..core.cover_cropper import CoverCropper
 from ..models import ItemType, OperationItem, OperationType
 from ..utils.signal_handler import get_interrupt_handler
 from .plugin_manager import PluginManager, get_plugin_manager
@@ -54,6 +55,7 @@ class ExecutionManager:
         self.m3u8_downloader = M3U8Downloader(config)
         self.metadata_saver = MetadataSaver(config)
         self.file_mover = FileMover(config)
+        self.cover_cropper = CoverCropper(config)
         # 初始化 Jellyfin 助手
         self.jellyfin_helper = None
         if JellyfinDownloadHelper and config.jellyfin.enabled:
@@ -446,6 +448,8 @@ class ExecutionManager:
             else:
                 # 对于其他类型, 暂时不支持
                 return DummyOperator(self.config)
+        elif item.opt_type == OperationType.CROP_COVER:
+            return self.cover_cropper
         elif item.opt_type == OperationType.SAVE_METADATA:
             # 如果是元数据类型，使用MetadataSaver
             return self.metadata_saver
@@ -688,8 +692,11 @@ class ExecutionManager:
             custom_filename_prefix = parent_item.get_custom_filename_prefix()
             # 获取父项的目标文件夹
             target_folder = os.path.dirname(parent_target_path)
-            target_path, _ = self._get_target_path_for_item(item, target_folder, custom_filename_prefix)
+            if item.opt_type == OperationType.CROP_COVER:
+                item.set_source_path(parent_target_path)
+            target_path, name_prefix = self._get_target_path_for_item(item, target_folder, custom_filename_prefix)
             item.set_target_path(target_path)
+            item.set_custom_filename_prefix(name_prefix)
 
     def _get_target_path_for_item(
         self,

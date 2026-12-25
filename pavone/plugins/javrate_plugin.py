@@ -7,7 +7,9 @@ Javrate复合型插件
 
 import json
 import re
+from html import unescape
 from typing import Any, Callable, Dict, List, Optional, cast
+from urllib.parse import urljoin
 
 import requests
 
@@ -33,6 +35,13 @@ PLUGIN_PRIORITY = 30
 SUPPORTED_DOMAINS = ["javrate.com", "www.javrate.com"]
 
 SITE_NAME = "Javrate"
+PLAYER_PATH_PATTERN = re.compile(r"""(?:https?://(?:www\.)?javrate\.com)?(/player/v2\?payload=[^"'<>\s]+)""")
+SIGNED_PLAYLIST_PATTERN = re.compile(r"""initialSignedUrl:\s*['"]([^'"]+)['"]""")
+# 播放器实际会带上这些头。CDN 真正校验的是签名查询参数，但保持与播放器一致。
+PLAYBACK_HEADERS = {
+    "Referer": "https://www.javrate.com/",
+    "Origin": "https://www.javrate.com",
+}
 
 
 class JavratePlugin(ExtractorPlugin, MetadataPlugin):
@@ -67,19 +76,27 @@ class JavratePlugin(ExtractorPlugin, MetadataPlugin):
         max_retry: Optional[int] = None,
         cookies: Optional[Dict[str, str]] = None,
         should_retry: Optional[Callable[[requests.RequestException], bool]] = None,
+        include_player: bool = False,
     ) -> requests.Response:
         """使用浏览器自动化绕过 Cloudflare 保护获取网页内容
 
         通过 HttpUtils.fetch_with_browser() 获取页面，
         浏览器会在获取完成后自动关闭。
+        include_player 为 True 时，在同一会话中继续打开播放器页。
         """
         proxy_config = self.config.proxy
+        followed_pages: List[str] = []
         resp = HttpUtils.fetch_with_browser(
             url=url,
             proxy_config=proxy_config,
             logger=self.logger,
             max_wait=timeout,
+            follow_url=(lambda html: self._player_url(url, html)) if include_player else None,
+            follow_wait_for=["initialSignedUrl"],
+            followed_pages=followed_pages if include_player else None,
         )
+        if followed_pages:
+            resp.related_html = followed_pages[0]  # type: ignore[attr-defined]
 
         if resp.status_code != 200 and not no_exceptions:
             resp.raise_for_status()
@@ -194,7 +211,7 @@ class JavratePlugin(ExtractorPlugin, MetadataPlugin):
         if not self.can_handle(url):
             return []
         try:
-            response = self.fetch(url)
+            response = self.fetch(url, include_player=True)
             html = response.text
             if not html:
                 self.logger.error("无法获取网页内容")
@@ -205,16 +222,26 @@ class JavratePlugin(ExtractorPlugin, MetadataPlugin):
             if not metadata or not metadata.code:
                 return []
 
-            # 提取 m3u8 链接
+            # JSON-LD 的 contentUrl 没有签名，跟随重定向后 CDN 会返回 403。
+            # 可播放地址在播放器页的 initialSignedUrl 中。
             json_ld = self._parse_json_ld(html)
-            m3u8_url = self._extract_m3u8(html, json_ld)
+            player_html = getattr(response, "related_html", None)
+            signed_url = self._extract_signed_playlist(player_html) if isinstance(player_html, str) else None
+            if not signed_url:
+                player_url = self._player_url(url, html)
+                if player_url:
+                    player_response = self.fetch(player_url)
+                    signed_url = self._extract_signed_playlist(player_response.text)
+            m3u8_url = signed_url or self._extract_m3u8(html, json_ld)
             if not m3u8_url:
                 self.logger.error("未找到m3u8链接")
                 return []
+            if not signed_url:
+                self.logger.warning("未找到播放器签名地址，回退到页面中的未签名 m3u8")
 
             # 构建操作项
             builder = OperationItemBuilder(SITE_NAME, metadata.title, metadata.code)
-            builder.add_stream(url=m3u8_url, quality=Quality.UNKNOWN)
+            builder.add_stream(url=m3u8_url, quality=Quality.UNKNOWN, custom_headers=dict(PLAYBACK_HEADERS))
             builder.set_metadata(metadata)
             if metadata.cover:
                 builder.set_cover(metadata.cover)
@@ -255,6 +282,20 @@ class JavratePlugin(ExtractorPlugin, MetadataPlugin):
             return None
 
     # ==================== 私有辅助方法 ====================
+
+    def _player_url(self, page_url: str, html: str) -> Optional[str]:
+        """从详情页提取播放器地址。签名后的 m3u8 不在详情页本身。"""
+        match = PLAYER_PATH_PATTERN.search(html)
+        if not match:
+            return None
+        return urljoin(page_url, unescape(match.group(1)))
+
+    def _extract_signed_playlist(self, player_html: str) -> Optional[str]:
+        """从播放器页提取带 token 的主播放列表。"""
+        match = SIGNED_PLAYLIST_PATTERN.search(player_html)
+        if not match:
+            return None
+        return unescape(match.group(1))
 
     def _extract_m3u8(self, html: str, json_ld: Optional[Dict[str, Any]] = None) -> Optional[str]:
         """从HTML中提取m3u8链接

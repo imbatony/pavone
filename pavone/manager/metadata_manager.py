@@ -77,6 +77,7 @@ class MetadataManager:
                     if movie_metadata.code and movie_metadata.code != identifier:
                         self._cache[movie_metadata.code] = movie_metadata
                     return movie_metadata
+                self.logger.warning(f"插件 {extractor.name} 未返回元数据 ({identifier})，尝试下一个来源")
             except Exception as e:
                 self.logger.warning(f"插件 {extractor.name} 提取失败 ({identifier}): {e}")
                 continue

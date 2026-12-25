@@ -59,6 +59,28 @@ class TestMissAVPlugin(unittest.TestCase):
 
     # ==================== 搜索功能测试 ====================
 
+    def test_skip_fc2_search_without_network(self) -> None:
+        with patch.object(self.plugin, "fetch") as fetch:
+            for keyword in ("FC2-4821679", "fc2_ppv_4821679", "FC2PPV4821679", "[HD] FC2-PPV-4821679"):
+                self.assertEqual(self.plugin.search(keyword), [])
+            fetch.assert_not_called()
+        self.assertTrue(self.plugin.can_extract("https://missav.ai/ja/fc2-ppv-4821679"))
+
+    def test_search_non_fc2_code(self) -> None:
+        with patch.object(self.plugin, "fetch", return_value=Mock(status_code=200, text="")) as fetch:
+            results = self.plugin.search("TEST-123")
+            fetch.assert_called_once()
+        self.assertEqual([result.code for result in results], ["TEST-123"])
+
+    def test_keyword_search_filters_fc2_before_limit(self) -> None:
+        html = "".join(
+            f'<a class="text-secondary group-hover:text-primary" href="https://missav.ai/ja/{code}" alt="{code}">item</a>'
+            for code in ("fc2-ppv-4821679", "test-123")
+        )
+        with patch.object(self.plugin, "fetch", return_value=Mock(status_code=200, text=html)):
+            results = self.plugin.search("keyword", limit=1)
+        self.assertEqual([result.code for result in results], ["TEST-123"])
+
     def test_parse_search_results(self):
         """测试搜索结果解析"""
         # 读取搜索结果HTML文件

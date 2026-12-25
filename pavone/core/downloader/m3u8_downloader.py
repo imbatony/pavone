@@ -2,6 +2,7 @@
 M3U8视频下载器实现
 """
 
+import filecmp
 import hashlib
 import os
 import re
@@ -18,6 +19,7 @@ from pavone.config.settings import Config
 
 from ...models import OperationItem, ProgressCallback, ProgressInfo
 from ...models.progress_info import SegmentResult
+from ..exceptions import DownloadError
 from .base import BaseDownloader
 
 
@@ -82,30 +84,86 @@ class M3U8Downloader(BaseDownloader):
         except Exception as e:
             raise requests.RequestException(f"Failed to download M3U8 playlist: {e}")
 
-    def _append_playlist_access_token(self, media_url: str, playlist_url: str) -> str:
-        """把播放列表 URL 上的 access_token 附加到同源媒体地址。
+    # 这些参数出现在播放列表 URL 上时，必须原样带到同源分片、密钥和子播放列表。
+    # 只带 Referer/Origin 无法通过 Javrate CDN 校验。
+    _AUTH_QUERY_KEYS = ("access_token", "token", "expires", "token_path", "vid")
 
-        AV01 改版后媒体分片是绝对地址，且不会继承播放列表的查询参数。
-        缺少 access_token 时 CDN 会返回 403。
+    def _append_playlist_access_token(self, media_url: str, playlist_url: str) -> str:
+        """把播放列表 URL 上的认证查询参数附加到同源媒体地址。
+
+        AV01 的 access_token、Javrate 的 token/expires/token_path/vid 都不会被
+        子播放列表或分片继承。缺少这些参数时 CDN 会返回 403。
         """
         playlist = urlparse(playlist_url)
-        token_match = re.search(r"(?:^|&)access_token=([^&]*)", playlist.query)
-        if not token_match or not token_match.group(1):
+        if not playlist.query:
             return media_url
 
         media = urlparse(media_url)
-        if media.netloc and playlist.netloc and media.netloc.lower() != playlist.netloc.lower():
-            return media_url
-        if re.search(r"(?:^|&)access_token=", media.query):
+        if media.scheme != playlist.scheme or media.netloc.lower() != playlist.netloc.lower():
             return media_url
 
-        separator = "&" if media.query else "?"
-        return f"{media_url}{separator}access_token={token_match.group(1)}"
+        existing = {part.split("=", 1)[0] for part in media.query.split("&") if part}
+        extras: list[str] = []
+        for part in playlist.query.split("&"):
+            if "=" not in part:
+                continue
+            key, value = part.split("=", 1)
+            if key in self._AUTH_QUERY_KEYS and value and key not in existing:
+                extras.append(part)
+        if not extras:
+            return media_url
+
+        return media._replace(query="&".join(filter(None, [media.query, *extras]))).geturl()
 
     def _resolve_media_url(self, reference: str, base_url: str, playlist_url: str) -> str:
         """解析媒体地址，并在需要时附加播放列表认证参数。"""
         absolute_url = reference if reference.startswith("http") else urljoin(base_url, reference)
         return self._append_playlist_access_token(absolute_url, playlist_url)
+
+    def _playlist_base_url(self, url: str) -> str:
+        """返回播放列表所在目录，忽略查询参数。"""
+        path = url.split("?", 1)[0]
+        return "/".join(path.split("/")[:-1]) + "/"
+
+    def _select_variant_playlist(self, content: str, base_url: str, playlist_url: str) -> Optional[str]:
+        """从主播放列表中选择带宽最高的媒体播放列表。不是主播放列表时返回 None。"""
+        if "#EXT-X-STREAM-INF" not in content:
+            return None
+
+        best_url: Optional[str] = None
+        best_bandwidth = -1
+        pending_bandwidth: Optional[int] = None
+        for raw_line in content.splitlines():
+            line = raw_line.strip()
+            if line.startswith("#EXT-X-STREAM-INF"):
+                match = re.search(r"(?:[:,])\s*BANDWIDTH=(\d+)", line)
+                pending_bandwidth = int(match.group(1)) if match else 0
+                continue
+            if pending_bandwidth is None or not line or line.startswith("#"):
+                continue
+            if pending_bandwidth > best_bandwidth:
+                best_bandwidth = pending_bandwidth
+                best_url = self._resolve_media_url(line, base_url, playlist_url)
+            pending_bandwidth = None
+        return best_url
+
+    def _resolve_media_playlist(self, url: str, headers: Dict[str, str]) -> Tuple[str, str]:
+        """下载播放列表；如果是主播放列表，则继续解析到媒体播放列表。"""
+        visited: set[str] = set()
+        while True:
+            if url in visited or len(visited) >= 4:
+                raise DownloadError("主播放列表存在循环或嵌套层数过多")
+            visited.add(url)
+            content = self._download_m3u8_playlist(url, headers)
+            if not content.lstrip("\ufeff \r\n\t").startswith("#EXTM3U"):
+                raise DownloadError("服务器未返回有效的 M3U8 播放列表")
+            if "#EXT-X-STREAM-INF:" not in content:
+                return url, content
+            variant = self._select_variant_playlist(content, self._playlist_base_url(url), url)
+            if not variant:
+                raise DownloadError("主播放列表未包含可用的媒体播放列表")
+            self.logger.info("发现主播放列表，继续解析媒体播放列表")
+            url = variant
 
     def _parse_m3u8_playlist(self, content: str, base_url: str, playlist_url: str = "") -> List[str]:
         """
@@ -315,6 +373,11 @@ class M3U8Downloader(BaseDownloader):
         if not segment_files:
             return False
 
+        # 首文件为初始化段；不同时间的 fMP4 分片应包含不同的解码时间戳。
+        if len(segment_files) >= 4 and all(filecmp.cmp(segment_files[1], path, shallow=False) for path in segment_files[2:]):
+            self.logger.error("所有 fMP4 媒体分片内容完全相同，请检查播放授权或重新获取播放列表，已停止合并")
+            return False
+
         with open(output_file, "wb") as output:
             for segment_file in segment_files:
                 with open(segment_file, "rb") as source:
@@ -468,6 +531,8 @@ class M3U8Downloader(BaseDownloader):
         ffmpeg_success = False
         if init_segment_path:
             ffmpeg_success = self._merge_fmp4(segment_files, output_file)
+            if not ffmpeg_success:
+                return False
         elif shutil.which("ffmpeg"):
             try:
                 with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False) as f:
@@ -494,10 +559,7 @@ class M3U8Downloader(BaseDownloader):
         # 清理缓存
         temp_dir = ctx["temp_dir"]
         try:
-            cleanup_files = list(downloaded_segments.values())
-            if init_segment_path:
-                cleanup_files.append(init_segment_path)
-            for sf in cleanup_files:
+            for sf in segment_files:
                 if os.path.exists(sf):
                     os.remove(sf)
             os.rmdir(temp_dir)
@@ -521,6 +583,8 @@ class M3U8Downloader(BaseDownloader):
         Returns:
             bool: 下载是否成功
         """
+        self._last_segment_results = None
+        self._last_download_context = None
         target_path: Optional[str] = item.get_target_path()
         if not target_path:
             self.logger.warning("目标路径未设置，无法下载")
@@ -544,10 +608,10 @@ class M3U8Downloader(BaseDownloader):
             # 获取有效的HTTP头部
             headers = item.get_effective_headers(self.download_config.headers)
             self._request_headers = headers
-            # 下载M3U8播放列表
-            m3u8_content = self._download_m3u8_playlist(url, headers)
+            # 下载M3U8播放列表，并展开主播放列表
+            url, m3u8_content = self._resolve_media_playlist(url, headers)
             # 解析播放列表，获取视频段URL列表
-            base_url = "/".join(url.split("/")[:-1]) + "/"
+            base_url = self._playlist_base_url(url)
             segment_urls = self._parse_m3u8_playlist(m3u8_content, base_url, url)
 
             if not segment_urls:
@@ -812,6 +876,8 @@ class M3U8Downloader(BaseDownloader):
             ffmpeg_success = False
             if init_segment_path:
                 ffmpeg_success = self._merge_fmp4(segment_files, output_file)
+                if not ffmpeg_success:
+                    return False
             else:
                 try:
                     import shutil

@@ -10,13 +10,48 @@ import click
 
 from ...config.settings import get_config
 from ...manager.execution import create_exe_manager
-from ...manager.metadata_manager import get_metadata_manager
+from ...manager.metadata_manager import MetadataManager, get_metadata_manager
 from ...manager.plugin_manager import get_plugin_manager
-from ...manager.search_manager import get_search_manager
+from ...manager.search_manager import SearchManager, get_search_manager
+from ...models import MovieMetadata
+from ...utils.code_extract_utils import CodeExtractUtils
 from ...utils.file_operation_builder import FileOperationBuilder
 from ...utils.filename_parser import FilenameParser
 from ...utils.format_utils import FormatUtils
 from .utils import confirm_action, echo_error, echo_info, echo_success, echo_warning
+
+
+def _find_metadata(
+    keyword: str, metadata_manager: MetadataManager, search_manager: SearchManager, *, match_code: bool
+) -> Optional[MovieMetadata]:
+    """按来源优先级查找，自动整理时不采用其他番号的搜索结果。"""
+    expected = CodeExtractUtils.extract_code_from_text(keyword) if match_code else None
+
+    def matches(code: Optional[str]) -> bool:
+        actual = CodeExtractUtils.extract_code_from_text(code) if code else None
+        return not expected or not actual or expected == actual
+
+    echo_info("  按优先级尝试番号元数据源...")
+    metadata = metadata_manager.get_metadata(keyword)
+    if metadata and matches(metadata.code):
+        return metadata
+
+    echo_info("  番号元数据源均未成功，按优先级搜索其他来源...")
+    found_results = False
+    for result in search_manager.iter_search(keyword):
+        found_results = True
+        identifier = result.url or result.code
+        if not identifier or not matches(result.code):
+            continue
+        echo_info(f"  找到: {result.title or result.code} ({result.site})")
+        metadata = metadata_manager.get_metadata(identifier)
+        if metadata and matches(metadata.code):
+            return metadata
+        echo_warning(f"  元数据源 {result.site} 未返回匹配的元数据，尝试下一个结果")
+
+    echo_warning("  所有搜索结果均未能获取元数据，跳过" if found_results else "  未找到搜索结果，跳过")
+    return None
+
 
 # 支持的视频扩展名
 VIDEO_EXTENSIONS = {
@@ -177,26 +212,11 @@ def organize(
                     search_keyword = code
                     echo_info(f"  识别番号: {search_keyword}")
 
-                # 2. 搜索获取 URL
-                echo_info("  搜索元数据源...")
-                search_results = search_manager.search(search_keyword)
-
-                if not search_results:
-                    echo_warning("  未找到搜索结果，跳过")
-                    skipped_count += 1
-                    continue
-
-                # 使用第一个搜索结果
-                search_result = search_results[0]
-                source_name = getattr(search_result, "source", "unknown")
-                echo_info(f"  找到: {search_result.title or search_result.code} ({source_name})")
-
-                # 3. 从搜索结果获取完整元数据
-                echo_info("  获取详细元数据...")
-                metadata = metadata_manager.get_metadata_from_search_result(search_result)
-
+                # 2. 先按番号尝试元数据插件，避免遗漏不提供搜索功能的来源。
+                metadata = _find_metadata(
+                    search_keyword, metadata_manager, search_manager, match_code=not (keyword and len(video_files) == 1)
+                )
                 if not metadata:
-                    echo_warning("  未能获取元数据，跳过")
                     skipped_count += 1
                     continue
 

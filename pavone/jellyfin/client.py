@@ -4,6 +4,7 @@ Jellyfin API 客户端包装器
 基于 jellyfin-apiclient-python 库，提供简化的 API 接口和错误处理。
 """
 
+import base64
 import logging
 from typing import Any, Dict, List, Optional
 
@@ -691,10 +692,10 @@ class JellyfinClientWrapper:
             self.logger.debug(f"Content-Type: {content_type}")
             self.logger.debug(f"图片大小: {len(image_data)} bytes")
 
-            # 参考实际请求案例，直接 POST 二进制数据
+            # Jellyfin 会先对请求体做 Base64 解码，Content-Type 仍使用图片的 MIME 类型。
             response = requests.post(
                 endpoint,
-                data=image_data,
+                data=base64.b64encode(image_data),
                 headers=headers,
                 verify=self.config.verify_ssl,
                 timeout=30,

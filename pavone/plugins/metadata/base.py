@@ -34,6 +34,8 @@ class MetadataPlugin(BasePlugin):
     包括视频代码、标题、演员、导演、发行日期等信息。
     """
 
+    crop_cover: bool = False  # 封面来源为双面封套，需从右侧裁出正封
+
     def __init__(
         self,
         name: Optional[str] = None,

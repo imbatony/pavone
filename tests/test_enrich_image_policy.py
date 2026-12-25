@@ -1,17 +1,75 @@
 """enrich 命令的图片策略 (ImagePolicy) 与 should_upload_image 单元测试"""
 
+from pathlib import Path
 from typing import Any, Dict
+from unittest.mock import patch
 
 import pytest
+from click.testing import CliRunner
+from PIL import Image
 
 from pavone.cli.commands.enrich_helper import (
     IMAGE_KIND_BACKDROP,
     IMAGE_KIND_PRIMARY,
     IMAGE_KIND_THUMB,
+    ImageManager,
     ImagePolicy,
     should_upload_image,
 )
+from pavone.cli.commands.metadata import enrich
+from pavone.config.configs import Config
+from pavone.models import MovieMetadata
 from pavone.models.jellyfin_item import ItemMetadata
+from pavone.plugins.av01_plugin import AV01Plugin
+
+
+@pytest.mark.parametrize(
+    "options, expected",
+    [
+        (["--images", "all"], {"Primary": (448, 640), "Thumb": (952, 640)}),
+        (["--cover", "all", "--thumb", "none"], {"Primary": (448, 640)}),
+        (["--images", "missing-only"], {"Thumb": (952, 640)}),
+        (["--images", "none"], {}),
+    ],
+)
+def test_enrich_jacket_without_text_changes(tmp_path: Path, options: list[str], expected: dict[str, tuple[int, int]]) -> None:
+    config = Config()
+    config.jellyfin.enabled = True
+    config.jellyfin.server_url = "https://jellyfin.example"
+    url = "https://www.av01.media/jp/video/217688/mida-798-lada"
+    movie = MovieMetadata(
+        identifier="test", site="AV01", code="TEST", title="Test", url=url, cover="https://example.org/a.jpg"
+    )
+    source = tmp_path / "landscape.jpg"
+    Image.new("RGB", (952, 640)).save(source)
+    uploaded: dict[str, tuple[int, int]] = {}
+
+    def upload(item_id: str, path: str, kind: str) -> bool:
+        assert item_id == "video-id"
+        with Image.open(path) as image:
+            uploaded[kind] = image.size
+        return True
+
+    module = "pavone.cli.commands.metadata"
+    with (
+        patch(f"{module}.get_config", return_value=config),
+        patch(f"{module}.get_plugin_manager") as plugins,
+        patch.object(AV01Plugin, "extract_metadata", return_value=movie),
+        patch(f"{module}.JellyfinClientWrapper") as client,
+        patch(f"{module}.MetadataComparison.display_comparison", return_value=(0, 0, 0)),
+        patch(f"{module}.JellyfinMetadataUpdater.update_jellyfin_metadata") as update,
+        patch.object(ImageManager, "download_image", return_value=source) as download,
+        patch.object(ImageManager, "cleanup_temp_dir"),
+    ):
+        plugins.return_value.get_metadata_extractors.return_value = [AV01Plugin()]
+        client.return_value.get_item.return_value.metadata = {"ImageTags": {"Primary": "existing"}}
+        client.return_value.upload_image.side_effect = upload
+        result = CliRunner().invoke(enrich, [url, "video-id", "--yes", *options], standalone_mode=False)
+        assert result.return_value == 0, result.output
+        assert uploaded == expected
+        assert download.call_count == int(bool(expected))
+        client.return_value.download_remote_image.assert_not_called()
+        update.assert_not_called()
 
 
 def _make_item(

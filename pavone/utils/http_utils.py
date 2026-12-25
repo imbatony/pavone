@@ -176,6 +176,10 @@ class HttpUtils:
         pre_visit_url: Optional[str] = None,
         browser_user_data_path: Optional[str] = None,
         browser_load_mode: Optional[Literal["normal", "eager", "none"]] = None,
+        follow_url: Optional[Callable[[str], Optional[str]]] = None,
+        follow_wait_for: Optional[List[str]] = None,
+        followed_pages: Optional[List[str]] = None,
+        not_found_check: Optional[Callable[[str], bool]] = None,
     ) -> requests.Response:
         """使用真实浏览器（DrissionPage）获取网页内容，可绕过 Cloudflare Turnstile 等保护
 
@@ -201,10 +205,11 @@ class HttpUtils:
             browser_user_data_path: 浏览器用户数据目录。提供后可复用 Cloudflare / 年龄确认 Cookie，
                                     避免每次都从全新浏览器环境开始。
             browser_load_mode: DrissionPage 页面加载策略（normal/eager/none），用于减少等待资源加载时间。
+            not_found_check: 判断页面是否明确不存在；匹配后立即关闭浏览器并返回 404 响应。
 
         Returns:
             requests.Response: 包含页面 HTML 的响应对象。
-            成功时 status_code=200，失败时 status_code=503。
+            成功时 status_code=200，页面不存在时为 404，其他失败为 503。
         """
         if wait_for_content is None:
             wait_for_content = ["application/ld+json", "og:title"]
@@ -224,6 +229,10 @@ class HttpUtils:
                 pre_visit_url=pre_visit_url,
                 browser_user_data_path=browser_user_data_path,
                 browser_load_mode=browser_load_mode,
+                follow_url=follow_url,
+                follow_wait_for=follow_wait_for,
+                followed_pages=followed_pages,
+                not_found_check=not_found_check,
             )
         except Exception as e:
             if logger:
@@ -233,7 +242,7 @@ class HttpUtils:
         resp = requests.Response()
         resp.url = url
         if html:
-            resp.status_code = 200
+            resp.status_code = 404 if not_found_check and not_found_check(html) else 200
             resp._content = html.encode("utf-8")
             resp.encoding = "utf-8"
         else:
@@ -254,6 +263,10 @@ class HttpUtils:
         pre_visit_url: Optional[str] = None,
         browser_user_data_path: Optional[str] = None,
         browser_load_mode: Optional[Literal["normal", "eager", "none"]] = None,
+        follow_url: Optional[Callable[[str], Optional[str]]] = None,
+        follow_wait_for: Optional[List[str]] = None,
+        followed_pages: Optional[List[str]] = None,
+        not_found_check: Optional[Callable[[str], bool]] = None,
     ) -> Optional[str]:
         """内部方法：使用 DrissionPage 浏览器获取页面 HTML
 
@@ -320,16 +333,24 @@ class HttpUtils:
                     time.sleep(1)
                     continue
 
+                is_cloudflare = any(c in html for c in _CLOUDFLARE_MARKERS)
+                if not_found_check and not is_cloudflare and not_found_check(html):
+                    if logger:
+                        logger.info(f"目标页面不存在，停止等待: {url}")
+                    return html
+
                 # 检查期望内容是否出现（且不含拒绝内容）
                 for marker in wait_for_content:
                     if marker in html and not any(r in html for r in reject_content):
                         if logger:
                             logger.info(f"页面加载完成（检测到 {marker}）")
+                        HttpUtils._capture_followed_page(
+                            tab, html, follow_url, follow_wait_for, followed_pages, max_wait, logger
+                        )
                         return html
 
                 # 自愈: 页面已渲染且非 Cloudflare 挑战，但仍未达标
                 # （多为 cookie 未生效、停在年龄确认等拦截页）→ 补设 cookie 并 reload
-                is_cloudflare = any(c in html for c in _CLOUDFLARE_MARKERS)
                 if is_cloudflare and logger and not cloudflare_notice_logged:
                     logger.warning("检测到 Cloudflare 验证页，请在浏览器窗口中手动完成验证")
                     cloudflare_notice_logged = True
@@ -354,6 +375,7 @@ class HttpUtils:
             if html and any(m in html for m in wait_for_content):
                 if logger:
                     logger.warning("等待超时，但已检测到目标标记，返回当前内容")
+                HttpUtils._capture_followed_page(tab, html, follow_url, follow_wait_for, followed_pages, max_wait, logger)
                 return html
 
             if logger:
@@ -365,6 +387,51 @@ class HttpUtils:
                 browser.quit()
             except Exception:
                 pass
+
+    @staticmethod
+    def _capture_followed_page(
+        tab: object,
+        html: str,
+        follow_url: Optional[Callable[[str], Optional[str]]],
+        follow_wait_for: Optional[List[str]],
+        followed_pages: Optional[List[str]],
+        max_wait: int,
+        logger: Optional[Logger],
+    ) -> None:
+        """在同一浏览器会话中打开详情页关联的播放器页面。"""
+        if not follow_url or followed_pages is None or not html:
+            return
+        try:
+            next_url = follow_url(html)
+        except Exception as exc:
+            if logger:
+                logger.warning(f"解析关联页面失败: {exc}")
+            return
+        if not next_url:
+            return
+
+        markers = follow_wait_for or [".m3u8"]
+        tab.get(next_url)  # type: ignore[union-attr]
+        tab.wait.doc_loaded()  # type: ignore[union-attr]
+        start_time = time.time()
+        followed = ""
+        while time.time() - start_time < max_wait:
+            followed = cast(str, tab.html)  # type: ignore[union-attr]
+            if (
+                followed
+                and any(marker in followed for marker in markers)
+                and not any(marker in followed for marker in _CLOUDFLARE_MARKERS)
+            ):
+                followed_pages.append(followed)
+                if logger:
+                    logger.info("已加载关联页面")
+                return
+            time.sleep(1)
+
+        if followed and any(marker in followed for marker in markers):
+            followed_pages.append(followed)
+            if logger:
+                logger.warning("关联页面等待超时，返回当前内容")
 
     @staticmethod
     def _wait_pass_cloudflare(tab: object, max_wait: int) -> None:

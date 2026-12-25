@@ -4,7 +4,7 @@
 负责管理和执行搜索操作,从 PluginManager 迁移搜索业务逻辑。
 """
 
-from typing import TYPE_CHECKING, List, Optional
+from typing import TYPE_CHECKING, Iterator, List, Optional
 
 from ..config.logging_config import get_logger
 from ..models import SearchResult
@@ -41,34 +41,32 @@ class SearchManager:
         Returns:
             合并后的搜索结果列表
         """
+        results = list(self.iter_search(keyword, limit, enable_sites))
+        self.logger.info(f"搜索关键词 '{keyword}' 共返回 {len(results)} 个结果")
+        return results
+
+    def iter_search(self, keyword: str, limit: int = 20, enable_sites: Optional[List[str]] = None) -> Iterator[SearchResult]:
+        """按插件优先级逐个搜索并返回结果，调用方可在成功后停止后续搜索。"""
         search_plugins = self.plugin_manager.get_all_search_plugins()
 
         if not search_plugins:
             self.logger.warning("没有可用的搜索插件")
-            return []
+            return
 
-        results: List[SearchResult] = []
         is_all_enabled = enable_sites and len(enable_sites) == 1 and enable_sites[0] == "All"
-
-        # 如果未指定站点，使用所有搜索插件
-        if enable_sites is None:
-            enable_sites = [plugin.get_site_name() for plugin in search_plugins]
 
         # 遍历所有搜索插件
         for plugin in search_plugins:
-            # 检查插件是否在启用列表中
-            if not is_all_enabled and plugin.get_site_name() not in enable_sites:
-                continue
-
             try:
+                if enable_sites is not None and not is_all_enabled and plugin.get_site_name() not in enable_sites:
+                    continue
+
                 self.logger.debug(f"使用插件 {plugin.name} 搜索关键词: {keyword}")
                 plugin_results = plugin.search(keyword, limit)
-                results.extend(plugin_results)
                 self.logger.debug(f"插件 {plugin.name} 返回 {len(plugin_results)} 个结果")
+                yield from plugin_results
             except Exception as e:
                 self.logger.warning(f"搜索插件 {plugin.name} 执行失败: {e}")
-        self.logger.info(f"搜索关键词 '{keyword}' 共返回 {len(results)} 个结果")
-        return results
 
     def search_with_dedup(self, keyword: str, limit: int = 20, enable_sites: Optional[List[str]] = None) -> List[SearchResult]:
         """执行搜索并去重
